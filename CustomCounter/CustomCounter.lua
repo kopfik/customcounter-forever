@@ -1,0 +1,859 @@
+-- CustomCounter - written entirely by AI (Claude), designed and tested in the game by the maintainer.
+--
+-- Counts what you choose - items in your bags, gold, currencies (emblems, tokens...) - towards a goal
+-- you set, and shows it on the screen in the style of the quest tracker:
+--     Frozen Orb
+--       - 12/20 (60%)
+-- /cc opens the list. The look and the window are the same as in Kill Counter.
+--
+-- Nothing is counted by the addon itself: the numbers are read from the game whenever they change
+-- (items in the bags, money, currencies), so they are always the real amounts of this character.
+
+local TRACKER_WIDTH = 260            -- as wide as the quest tracker
+local PAD_LEFT, PAD_RIGHT = 14, 13   -- space inside the optional window frame (as in Buff Checker)
+local PAD_TOP, PAD_BOTTOM = 33, 14
+local ROW = 28                       -- height of a line in the /cc window
+local GOLD_ICON = "Interface\\MoneyFrame\\UI-GoldIcon"
+
+-- CustomCounterDB = {
+--   chars[charKey] = { list = { { key, kind = "item" | "currency" | "gold", id, name, show, goal, left } ... } },
+--   pos = tracker position, frame = window frame on, compact, hidden, collapsed, sectionCollapsed }
+CustomCounterDB = CustomCounterDB
+local me        -- CustomCounterDB.chars[charKey]
+local RefreshList, UpdateTracker
+
+local function Short(n)
+	return BreakUpLargeNumbers and BreakUpLargeNumbers(n) or tostring(n)
+end
+
+-- "12/20 (60%)"; under 10 % with one decimal (17/15,000 = 0.1 %), so the first steps show too.
+-- left = the "left" tick of the line: "12/20 (8 left)" instead of the percent
+local function GoalText(count, goal, left)
+	if not goal then return Short(count) end
+	if left then return Short(count) .. "/" .. Short(goal) .. " (" .. Short(goal - count) .. " left)" end
+	local pct = count * 100 / goal
+	pct = pct < 10 and string.format("%.1f", math.floor(pct * 10) / 10) or tostring(math.floor(pct))
+	return Short(count) .. "/" .. Short(goal) .. " (" .. pct .. "%)"
+end
+
+local function CurrencyInfo(id)
+	return C_CurrencyInfo and C_CurrencyInfo.GetCurrencyInfo(id)
+end
+
+-- how much of it this character has now: items in the bags, the currency, gold (whole gold coins)
+local function Amount(entry)
+	if entry.kind == "item" then
+		return C_Item.GetItemCount(entry.id) or 0
+	elseif entry.kind == "currency" then
+		local info = CurrencyInfo(entry.id)
+		return info and info.quantity or 0
+	end
+	return math.floor(GetMoney() / 10000)
+end
+
+-- the name, as the game tells it (an item's name may come a moment later: it is kept in entry.name)
+local function NameOf(entry)
+	if entry.kind == "item" then
+		local name = C_Item.GetItemNameByID(entry.id)
+		if name then entry.name = name end
+		return entry.name or ("Item " .. entry.id)
+	elseif entry.kind == "currency" then
+		local info = CurrencyInfo(entry.id)
+		if info and info.name and info.name ~= "" then entry.name = info.name end
+		return entry.name or ("Currency " .. entry.id)
+	end
+	return "Gold"
+end
+
+local function IconOf(entry)
+	if entry.kind == "item" then
+		return C_Item.GetItemIconByID(entry.id)
+	elseif entry.kind == "currency" then
+		local info = CurrencyInfo(entry.id)
+		return info and info.iconFileID
+	end
+	return GOLD_ICON
+end
+
+---------------------------------------------------------------------------
+-- THE TRACKER ON THE SCREEN (looks like the quest tracker, as in Kill Counter)
+---------------------------------------------------------------------------
+local tracker = CreateFrame("Frame", "CustomCounterTracker", UIParent)
+tracker:SetSize(TRACKER_WIDTH, 20)
+tracker:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -280, -460)
+tracker:SetMovable(true)
+tracker:SetClampedToScreen(true)
+tracker:EnableMouse(false) -- takes the mouse only while Alt is held, so it never blocks clicks in the world
+
+local function TrackerFont(name, fallback) return _G[name] and name or fallback end
+local TITLE_COLOR = NORMAL_FONT_COLOR or { r = 1, g = 0.82, b = 0 }  -- the yellow of quest titles
+local LINE_COLOR = { r = 0.8, g = 0.8, b = 0.8 }                    -- the grey-white of objectives
+local DONE_COLOR = { r = 0.6, g = 0.6, b = 0.6 }                    -- a finished objective
+local TOP_HEIGHT = 32        -- the "Custom Counter" bar (like "All Objectives")
+local TOP_GAP = 6            -- space under it
+local HEADER_HEIGHT = 25     -- room a section bar takes (headerHeight)
+local SECTION_SPACING = 10   -- between two sections (moduleSpacing)
+local BLOCK_X = 20           -- lines start this far right of the bars (blockOffsetX)
+local FROM_HEADER_Y = 10     -- space under a section bar (fromHeaderOffsetY)
+local LINE_SPACING = 4       -- between lines (lineSpacing)
+local BLOCK_SPACING = 10     -- between two counters (fromBlockOffsetY)
+
+-- a bar with a title and a +/- button; collapse/expand = the atlas names of the button's two states
+local function MakeBar(height, atlas, text, collapse, expand, highlight, buttonX, buttonW, buttonH, onClick)
+	local bar = CreateFrame("Frame", nil, tracker)
+	bar:SetSize(TRACKER_WIDTH, height)
+	bar.bg = bar:CreateTexture(nil, "BACKGROUND")
+	bar.bg:SetAtlas(atlas, true)
+	bar.bg:SetPoint("CENTER")
+	bar.text = bar:CreateFontString(nil, "ARTWORK", TrackerFont("ObjectiveTrackerHeaderFont", "GameFontNormalMed2"))
+	bar.text:SetPoint("LEFT", 7, 0)
+	bar.text:SetText(text)
+	bar.button = CreateFrame("Button", nil, bar)
+	bar.button:SetSize(buttonW, buttonH)
+	bar.button:SetPoint("RIGHT", buttonX, 0)
+	bar.button:SetHighlightAtlas(highlight, "ADD")
+	bar.button:SetScript("OnClick", function()
+		PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+		onClick()
+		UpdateTracker()
+	end)
+	bar.SetCollapsed = function(self, collapsed)
+		local state = collapsed and expand or collapse
+		self.button:SetNormalAtlas(state)
+		self.button:SetPushedAtlas(state .. "-pressed")
+	end
+	return bar
+end
+
+-- top bar, like "All Objectives": folds up the whole tracker
+local header = MakeBar(TOP_HEIGHT, "ui-questtracker-primary-objective-header", "Custom Counter",
+	"ui-questtrackerbutton-collapse-all", "ui-questtrackerbutton-expand-all", "ui-questtrackerbutton-red-highlight", -1, 18, 19,
+	function() CustomCounterDB.collapsed = not CustomCounterDB.collapsed or nil end)
+header:SetPoint("TOPLEFT", 0, 0)
+
+-- the two sections, like "Quests": each folds up on its own
+local SECTIONS = {
+	{ key = "items", title = "Items", has = function(entry) return entry.kind == "item" end },
+	{ key = "currencies", title = "Currencies", has = function(entry) return entry.kind ~= "item" end },
+}
+for _, section in ipairs(SECTIONS) do
+	section.bar = MakeBar(26, "UI-QuestTracker-Secondary-Objective-Header", section.title,
+		"ui-questtrackerbutton-secondary-collapse", "ui-questtrackerbutton-secondary-expand", "ui-questtrackerbutton-yellow-highlight", 1, 16, 16,
+		function()
+			CustomCounterDB.sectionCollapsed = CustomCounterDB.sectionCollapsed or {}
+			CustomCounterDB.sectionCollapsed[section.key] = not CustomCounterDB.sectionCollapsed[section.key] or nil
+		end)
+end
+
+local lines = {} -- title (yellow) + count (grey-white) + icon
+
+-- optional frame around the tracker: the same window frame as Buff Checker's
+local border = CreateFrame("Frame", "CustomCounterFrame", tracker, "ButtonFrameTemplate")
+border:SetFrameLevel(math.max(0, tracker:GetFrameLevel() - 1))
+ButtonFrameTemplate_HidePortrait(border)
+ButtonFrameTemplate_HideButtonBar(border)
+if border.Inset then border.Inset:Hide() end
+local BORDER_LAYOUT = {
+	disableSharpening = true,
+	TopLeftCorner = { layer = "OVERLAY", atlas = "UI-Frame-Metal-CornerTopLeft", x = -13, y = 16, },
+	TopRightCorner = { layer = "OVERLAY", atlas = "UI-Frame-Metal-CornerTopRight", x = 4, y = 16, },
+	BottomLeftCorner = { layer = "OVERLAY", atlas = "UI-Frame-Metal-CornerBottomLeft", x = -13, y = -3, },
+	BottomRightCorner = { layer = "OVERLAY", atlas = "UI-Frame-Metal-CornerBottomRight", x = 4, y = -3, },
+	TopEdge = { layer = "OVERLAY", atlas = "_UI-Frame-Metal-EdgeTop", x = 0, y = 0, x1 = 0, y1 = 0, },
+	BottomEdge = { layer = "OVERLAY", atlas = "_UI-Frame-Metal-EdgeBottom", x = 0, y = 0, x1 = 0, y1 = 0, },
+	LeftEdge = { layer = "OVERLAY", atlas = "!UI-Frame-Metal-EdgeLeft", x = 0, y = 0, x1 = 0, y1 = 0 },
+	RightEdge = { layer = "OVERLAY", atlas = "!UI-Frame-Metal-EdgeRight", x = 0, y = 0, x1 = 0, y1 = 0, },
+}
+if border.Bg then border.Bg:Hide() end
+if border.TopTileStreaks then border.TopTileStreaks:Hide() end
+local flatBg = CreateFrame("Frame", nil, border, "FlatPanelBackgroundTemplate")
+flatBg:SetFrameLevel(border:GetFrameLevel())
+flatBg:SetPoint("TOPLEFT", 2, -3)
+flatBg:SetPoint("BOTTOMRIGHT", -2, -3)
+if border.NineSlice then
+	border.NineSlice:SetPoint("BOTTOMRIGHT", 0, -5) -- the Forever client's bottom edge sits lower
+	NineSliceUtil.ApplyLayout(border.NineSlice, BORDER_LAYOUT, border.NineSlice:GetFrameLayoutTextureKit())
+end
+-- the corner pictures are bigger than a small frame: cut each down to its half of the frame
+local CORNERS = {
+	TopLeftCorner = { left = true, top = true }, TopRightCorner = { top = true },
+	BottomLeftCorner = { left = true }, BottomRightCorner = {},
+}
+local function FitCorners(width, height)
+	local ns = border.NineSlice
+	if not ns then return end
+	local halfW, halfH = math.floor((width + 13 + 4) / 2), math.floor((height + 16 + 8) / 2)
+	for key, side in pairs(CORNERS) do
+		local piece = ns[key]
+		local info = piece and C_Texture.GetAtlasInfo(BORDER_LAYOUT[key].atlas)
+		if info then
+			local w, h = math.min(info.width, halfW), math.min(info.height, halfH)
+			local l, r, t, b = 0, 1, 0, 1
+			if side.left then r = l + (r - l) * w / info.width else l = r - (r - l) * w / info.width end
+			if side.top then b = t + (b - t) * h / info.height else t = b - (b - t) * h / info.height end
+			piece:SetSize(w, h)
+			piece:SetTexCoord(l, r, t, b)
+		end
+	end
+end
+border:Hide()
+border.close = border.CloseButton
+local titleBar = border.TitleContainer or border
+
+border.gear = CreateFrame("Button", nil, titleBar, "UIPanelButtonTemplate")
+border.gear:SetSize(30, 20)
+border.gear:SetPoint("RIGHT", border.close, "LEFT", -2, 0)
+border.gear.icon = border.gear:CreateTexture(nil, "OVERLAY")
+border.gear.icon:SetTexture("Interface\\WorldMap\\GEAR_64GREY")
+border.gear.icon:SetVertexColor(1, 0.82, 0)
+border.gear.icon:SetPoint("CENTER")
+border.gear.icon:SetSize(16, 16)
+border.gear:SetScript("OnClick", function() CustomCounterWindow:SetShown(not CustomCounterWindow:IsShown()) end)
+
+border.title = titleBar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+border.title:SetPoint("TOPLEFT", border, "TOPLEFT", 8, -5)
+border.title:SetPoint("RIGHT", border.gear, "LEFT", -4, 0)
+border.title:SetJustifyH("CENTER")
+border.title:SetWordWrap(false)
+border.title:SetText("Custom Counter")
+
+-- hides the counts on the screen (the lines keep their show ticks); the "Hide" tick in /cc,
+-- /cc hide, /cc show and the X of the frame all go through here
+local function SetHidden(hidden)
+	CustomCounterDB.hidden = hidden or nil
+	UpdateTracker()
+	if RefreshList then RefreshList() end
+end
+border.close:SetScript("OnClick", function()
+	SetHidden(true)
+	print("Custom Counter: hidden - /cc show, or untick Hide in /cc, shows it again.")
+end)
+
+-- Alt+drag moves the tracker
+local function StartMove() if IsAltKeyDown() then tracker:StartMoving() end end
+local function StopMove()
+	tracker:StopMovingOrSizing()
+	local point, _, relPoint, x, y = tracker:GetPoint()
+	CustomCounterDB.pos = { point, relPoint, x, y }
+end
+-- middle click on the "Custom Counter" bar opens / closes the /cc window
+header:EnableMouse(true)
+header:SetScript("OnMouseUp", function(self, mouseButton)
+	if mouseButton == "MiddleButton" then CustomCounterWindow:SetShown(not CustomCounterWindow:IsShown()) end
+end)
+for _, f in ipairs({ tracker, border, header }) do
+	f:RegisterForDrag("LeftButton")
+	f:SetScript("OnDragStart", StartMove)
+	f:SetScript("OnDragStop", StopMove)
+end
+border:EnableMouse(true)
+
+-- one counter: yellow name, under it "- count" (or "- count/goal (%)"); returns the new y
+local n -- lines used so far
+local function AddLine(entry, y)
+	n = n + 1
+	local line = lines[n]
+	if not line then
+		line = {}
+		local font = TrackerFont("ObjectiveTrackerLineFont", "GameFontNormal")
+		line.title = tracker:CreateFontString(nil, "ARTWORK", font)
+		line.title:SetJustifyH("LEFT")
+		line.title:SetWordWrap(false)
+		line.title:SetTextColor(TITLE_COLOR.r, TITLE_COLOR.g, TITLE_COLOR.b)
+		line.count = tracker:CreateFontString(nil, "ARTWORK", font)
+		line.count:SetWidth(TRACKER_WIDTH - BLOCK_X)
+		-- the icon of the item / currency left of the name
+		line.icon = tracker:CreateTexture(nil, "ARTWORK")
+		line.icon:SetSize(16, 16)
+		line.icon:SetPoint("RIGHT", line.title, "LEFT", -2, 0)
+		lines[n] = line
+	end
+	local count = Amount(entry)
+	line.title:ClearAllPoints()
+	line.title:SetPoint("TOPLEFT", BLOCK_X, y)
+	line.title:SetText(NameOf(entry))
+	line.count:ClearAllPoints()
+	local compact = CustomCounterDB.compact
+	if compact then
+		-- compact: the count at the right end of the name's line, without the dash
+		line.title:SetWidth(TRACKER_WIDTH - BLOCK_X - 100)
+		line.count:SetPoint("TOPRIGHT", tracker, "TOPRIGHT", 0, y)
+		line.count:SetJustifyH("RIGHT")
+	else
+		line.title:SetWidth(TRACKER_WIDTH - BLOCK_X)
+		line.count:SetPoint("TOPLEFT", line.title, "BOTTOMLEFT", 0, -LINE_SPACING)
+		line.count:SetJustifyH("LEFT")
+	end
+	if entry.goal and count >= entry.goal then
+		-- done, like a finished quest objective: green tick, grey text
+		line.count:SetText("|A:common-icon-checkmark:12:12|a " .. Short(count) .. "/" .. Short(entry.goal))
+		line.count:SetTextColor(DONE_COLOR.r, DONE_COLOR.g, DONE_COLOR.b)
+	else
+		line.count:SetText((compact and "" or (QUEST_DASH or "- ")) .. GoalText(count, entry.goal, entry.left))
+		line.count:SetTextColor(LINE_COLOR.r, LINE_COLOR.g, LINE_COLOR.b)
+	end
+	local icon = IconOf(entry)
+	line.icon:SetTexture(icon)
+	line.icon:SetShown(icon ~= nil)
+	line.title:Show()
+	line.count:Show()
+	if compact then return y - line.title:GetStringHeight() - LINE_SPACING * 2 end
+	return y - line.title:GetStringHeight() - LINE_SPACING - line.count:GetStringHeight() - BLOCK_SPACING
+end
+
+UpdateTracker = function()
+	local framed = CustomCounterDB.frame
+	local folded = CustomCounterDB.sectionCollapsed or {}
+	-- with the window frame the top bar is left out (the frame has its own title) and cannot fold
+	local collapsed = CustomCounterDB.collapsed and not framed
+	header:SetShown(not framed)
+	header:SetCollapsed(collapsed)
+	local first = framed and 0 or -(TOP_HEIGHT + TOP_GAP) -- where the first section bar goes
+	local y = first
+	local total = 0
+	n = 0
+	for _, section in ipairs(SECTIONS) do
+		local shown = {}
+		for _, entry in ipairs(me and me.list or {}) do
+			if entry.show ~= false and section.has(entry) then shown[#shown + 1] = entry end
+		end
+		total = total + #shown
+		if #shown > 0 and not collapsed then
+			if y ~= first then y = y - SECTION_SPACING end
+			section.bar:ClearAllPoints()
+			section.bar:SetPoint("TOPLEFT", 0, y)
+			section.bar:SetCollapsed(folded[section.key])
+			section.bar:Show()
+			y = y - HEADER_HEIGHT
+			if not folded[section.key] then
+				y = y - FROM_HEADER_Y
+				for _, entry in ipairs(shown) do y = AddLine(entry, y) end
+				y = y + BLOCK_SPACING -- no gap after the last one
+			end
+		else
+			section.bar:Hide()
+		end
+	end
+	for i = n + 1, #lines do
+		lines[i].title:Hide()
+		lines[i].count:Hide()
+		lines[i].icon:Hide()
+	end
+	local height = math.max(collapsed and TOP_HEIGHT or HEADER_HEIGHT, -y)
+	tracker:SetHeight(height)
+	if CustomCounterDB.hidden or total == 0 then
+		tracker:Hide()
+		return
+	end
+	tracker:Show()
+	if framed then
+		local width, h = TRACKER_WIDTH + PAD_LEFT + PAD_RIGHT, height + PAD_TOP + PAD_BOTTOM
+		border:ClearAllPoints()
+		border:SetPoint("TOPLEFT", tracker, "TOPLEFT", -PAD_LEFT, PAD_TOP)
+		border:SetSize(width, h)
+		FitCorners(width, h)
+		border:Show()
+	else
+		border:Hide()
+	end
+end
+
+---------------------------------------------------------------------------
+-- THE /cc WINDOW
+---------------------------------------------------------------------------
+local window = CreateFrame("Frame", "CustomCounterWindow", UIParent, "ButtonFrameTemplate")
+window:Hide()
+window:SetSize(610, 460)
+window:SetPoint("CENTER")
+window:SetToplevel(true)
+window:SetMovable(true)
+window:SetClampedToScreen(true)
+window:EnableMouse(true)
+window:RegisterForDrag("LeftButton")
+window:SetScript("OnDragStart", window.StartMoving)
+window:SetScript("OnDragStop", window.StopMovingOrSizing)
+tinsert(UISpecialFrames, "CustomCounterWindow") -- Esc closes it
+local portrait = (window.PortraitContainer and window.PortraitContainer.portrait) or window.portrait
+if window.SetTitle then
+	window:SetTitle("Custom Counter")
+elseif CustomCounterWindowTitleText then
+	CustomCounterWindowTitleText:SetText("Custom Counter")
+end
+
+-- middle click anywhere over the window closes it (switched on one frame after it opens,
+-- so the middle click that opened it does not close it again)
+window:SetScript("OnEvent", function(self, event, mouseButton)
+	if mouseButton == "MiddleButton" and self:IsMouseOver() then self:Hide() end
+end)
+
+local function ButtonTip(button, title, text)
+	button:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:AddLine(title)
+		GameTooltip:AddLine(text, 1, 1, 1, true)
+		GameTooltip:Show()
+	end)
+	button:SetScript("OnLeave", function() GameTooltip:Hide() end)
+end
+
+-- top line: add gold (right of the portrait)
+local addGoldButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+addGoldButton:SetSize(100, 22)
+addGoldButton:SetPoint("TOPLEFT", 62, -32)
+addGoldButton:SetText("Add gold")
+ButtonTip(addGoldButton, "Add gold", "Counts the gold of this character (whole gold coins). Set a goal to see how far you are.")
+
+-- search: shows only the lines whose name contains the typed text (the rest are only hidden in the list)
+local search = CreateFrame("EditBox", nil, window, "SearchBoxTemplate")
+search:SetSize(180, 22)
+search:SetPoint("TOPRIGHT", -20, -32)
+search:SetMaxLetters(40)
+search:HookScript("OnTextChanged", function() RefreshList() end)
+
+local message = window:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+message:SetPoint("TOPLEFT", 62, -62)
+message:SetPoint("RIGHT", -16, 0)
+message:SetJustifyH("LEFT")
+
+local colShow = window:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+colShow:SetPoint("TOPLEFT", 16, -80)
+colShow:SetText("show")
+local colHave = window:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+colHave:SetPoint("TOPLEFT", 260, -80)
+colHave:SetText("have")
+local colGoal = window:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+colGoal:SetPoint("TOPLEFT", 334, -80)
+colGoal:SetText("goal")
+local colLeft = window:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+colLeft:SetPoint("TOPLEFT", 418, -80)
+colLeft:SetText("left")
+
+local scroll = CreateFrame("ScrollFrame", "CustomCounterScroll", window, "UIPanelScrollFrameTemplate")
+scroll:SetPoint("TOPLEFT", 10, -94)
+scroll:SetPoint("BOTTOMRIGHT", -32, 34)
+local content = CreateFrame("Frame", nil, scroll)
+content:SetSize(560, 10)
+scroll:SetScrollChild(content)
+
+-- first line of the list: add an item or a currency (as in Buff Checker / Kill Counter)
+local addRow = CreateFrame("Frame", nil, content)
+addRow:SetSize(560, 26)
+addRow:SetPoint("TOPLEFT", 0, -1)
+local addLabel = addRow:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+addLabel:SetPoint("LEFT", 4, 0)
+addLabel:SetText("Add:")
+
+local input = CreateFrame("EditBox", nil, addRow, "InputBoxTemplate")
+input:SetSize(200, 22)
+input:SetPoint("LEFT", addLabel, "RIGHT", 12, 0)
+input:SetAutoFocus(false)
+input:SetMaxLetters(255) -- room for a whole item link
+
+local addButton = CreateFrame("Button", nil, addRow, "UIPanelButtonTemplate")
+addButton:SetSize(60, 22)
+addButton:SetPoint("LEFT", input, "RIGHT", 6, 0)
+addButton:SetText("Add")
+ButtonTip(addButton, "Add", "Click into the field, then Shift + click an item in your bags or a currency in the Currency tab. "
+	.. "Or drag an item onto the field, or type an item ID (the number in the Wowhead URL), the name of an item in your bags or of a currency, or \"gold\".")
+
+local inputHint = addRow:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+inputHint:SetPoint("LEFT", addButton, "RIGHT", 8, 0)
+inputHint:SetText("Shift + click an item or currency")
+
+local frameBox = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
+frameBox:SetSize(24, 24)
+frameBox:SetPoint("BOTTOMLEFT", 10, 6)
+frameBox.label = window:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+frameBox.label:SetPoint("LEFT", frameBox, "RIGHT", 2, 0)
+frameBox.label:SetText("Frame")
+frameBox:SetScript("OnClick", function(self)
+	CustomCounterDB.frame = self:GetChecked() or nil
+	UpdateTracker()
+end)
+ButtonTip(frameBox, "Frame", "A window frame around the counts on the screen. Move them with Alt + drag.")
+
+local compactBox = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
+compactBox:SetSize(24, 24)
+compactBox:SetPoint("LEFT", frameBox.label, "RIGHT", 16, 0)
+compactBox.label = window:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+compactBox.label:SetPoint("LEFT", compactBox, "RIGHT", 2, 0)
+compactBox.label:SetText("Compact")
+compactBox:SetScript("OnClick", function(self)
+	CustomCounterDB.compact = self:GetChecked() or nil
+	UpdateTracker()
+end)
+ButtonTip(compactBox, "Compact", "The count on the same line as the name, at its right end.")
+
+local hideBox = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
+hideBox:SetSize(24, 24)
+hideBox:SetPoint("LEFT", compactBox.label, "RIGHT", 16, 0)
+hideBox.label = window:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+hideBox.label:SetPoint("LEFT", hideBox, "RIGHT", 2, 0)
+hideBox.label:SetText("Hide")
+hideBox:SetScript("OnClick", function(self) SetHidden(self:GetChecked()) end)
+ButtonTip(hideBox, "Hide", "Hides the counts on the screen; the lines keep their show ticks. Same as /cc hide, /cc show shows them again.")
+
+-- sorts the whole list by name, A to Z (the arrows can change it afterwards)
+local sortButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+sortButton:SetSize(80, 22)
+sortButton:SetPoint("LEFT", hideBox.label, "RIGHT", 20, 0)
+sortButton:SetText("Sort A-Z")
+sortButton:SetScript("OnClick", function()
+	table.sort(me.list, function(a, b) return NameOf(a):lower() < NameOf(b):lower() end)
+	UpdateTracker()
+	RefreshList()
+end)
+ButtonTip(sortButton, "Sort A-Z", "Puts the list in alphabetical order. The arrows can change it afterwards.")
+
+local moveHint = window:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+moveHint:SetPoint("BOTTOMRIGHT", -16, 12)
+moveHint:SetText("Alt + drag moves the counts")
+
+local rows = {}
+
+local function SaveGoal(box)
+	local entry = box:GetParent().entry
+	if not entry then return end
+	local n = tonumber(box:GetText())
+	entry.goal = (n and n > 0) and n or nil
+	box:SetText(entry.goal and tostring(entry.goal) or "")
+	box:GetParent().left:SetEnabled(entry.goal ~= nil)
+	UpdateTracker()
+end
+
+-- the up / down arrows of a line (as in Buff Checker)
+local function ArrowButton(parent, direction)
+	local b = CreateFrame("Button", nil, parent)
+	b:SetSize(22, 22)
+	b:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIcon-Scroll" .. direction .. "-Up")
+	b:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIcon-Scroll" .. direction .. "-Down")
+	b:SetDisabledTexture("Interface\\ChatFrame\\UI-ChatIcon-Scroll" .. direction .. "-Disabled")
+	b:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+	return b
+end
+
+-- moves a line one place up (-1) or down (1); the order is the order on the screen
+local function Move(entry, step)
+	for i, e in ipairs(me.list) do
+		if e == entry then
+			local j = i + step
+			if me.list[j] then
+				me.list[i], me.list[j] = me.list[j], me.list[i]
+				UpdateTracker()
+				RefreshList()
+			end
+			return
+		end
+	end
+end
+
+local function MakeRow(i)
+	local row = CreateFrame("Frame", nil, content)
+	row:SetSize(560, ROW - 2)
+	row:SetPoint("TOPLEFT", 0, -i * ROW) -- under the add line
+
+	row.box = CreateFrame("CheckButton", nil, row, "UICheckButtonTemplate")
+	row.box:SetSize(24, 24)
+	row.box:SetPoint("LEFT", 2, 0)
+	row.box:SetScript("OnClick", function(self)
+		row.entry.show = self:GetChecked() and true or false
+		UpdateTracker()
+		RefreshList() -- the line moves to the shown / not shown lines
+	end)
+
+	-- the icon of the item / currency; the mouse over it shows the game's tooltip
+	row.icon = CreateFrame("Frame", nil, row)
+	row.icon:SetSize(20, 20)
+	row.icon:SetPoint("LEFT", row.box, "RIGHT", 4, 0)
+	row.icon.tex = row.icon:CreateTexture(nil, "ARTWORK")
+	row.icon.tex:SetAllPoints()
+	row.icon:SetScript("OnEnter", function(self)
+		local entry = row.entry
+		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+		if entry.kind == "item" then
+			GameTooltip:SetItemByID(entry.id)
+		elseif entry.kind == "currency" then
+			GameTooltip:SetCurrencyByID(entry.id)
+		else
+			GameTooltip:AddLine("Gold")
+			GameTooltip:AddLine(GetMoneyString and GetMoneyString(GetMoney()) or Short(Amount(entry)), 1, 1, 1)
+		end
+		GameTooltip:Show()
+	end)
+	row.icon:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+	row.name = row:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+	row.name:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
+	row.name:SetWidth(190)
+	row.name:SetJustifyH("LEFT")
+	row.name:SetWordWrap(false)
+
+	row.count = row:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+	row.count:SetPoint("LEFT", 250, 0)
+	row.count:SetWidth(70)
+	row.count:SetJustifyH("LEFT")
+
+	row.goal = CreateFrame("EditBox", nil, row, "InputBoxTemplate")
+	row.goal:SetSize(70, 20)
+	row.goal:SetPoint("LEFT", 330, 0)
+	row.goal:SetAutoFocus(false)
+	row.goal:SetNumeric(true)
+	row.goal:SetMaxLetters(9)
+	row.goal:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+	row.goal:SetScript("OnEditFocusLost", SaveGoal)
+	ButtonTip(row.goal, "Goal", "How many you want to have. With a goal the count shows as 12/20 (60%). Empty = just the count.")
+
+	-- "left": how many are still missing, in place of the percent (only with a goal)
+	row.left = CreateFrame("CheckButton", nil, row, "UICheckButtonTemplate")
+	row.left:SetSize(24, 24)
+	row.left:SetPoint("LEFT", 410, 0)
+	row.left:SetScript("OnClick", function(self)
+		row.entry.left = self:GetChecked() or nil
+		UpdateTracker()
+	end)
+	row.left:SetMotionScriptsWhileDisabled(true)
+	ButtonTip(row.left, "Left", "Shows how many are still missing instead of the percent: 707/900 (193 left). Needs a goal.")
+
+	row.remove = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+	row.remove:SetSize(60, 20)
+	row.remove:SetPoint("RIGHT", 0, 0)
+	row.remove:SetText("Remove")
+	row.remove:SetScript("OnClick", function()
+		for n, e in ipairs(me.list) do
+			if e == row.entry then table.remove(me.list, n) break end
+		end
+		message:SetText("Removed " .. NameOf(row.entry) .. ".")
+		UpdateTracker()
+		RefreshList()
+	end)
+	ButtonTip(row.remove, "Remove", "Stops counting it (the goal is forgotten).")
+
+	row.down = ArrowButton(row, "Down")
+	row.down:SetPoint("RIGHT", row.remove, "LEFT", -6, 0)
+	row.down:SetScript("OnClick", function() Move(row.entry, 1) end)
+	row.up = ArrowButton(row, "Up")
+	row.up:SetPoint("RIGHT", row.down, "LEFT", 0, 0)
+	row.up:SetScript("OnClick", function() Move(row.entry, -1) end)
+
+	rows[i] = row
+	return row
+end
+
+-- the lines with the show tick always come first, then the ones without it (each keeps its order)
+local function ShownFirst()
+	local shown, hidden = {}, {}
+	for _, e in ipairs(me.list) do
+		if e.show ~= false then shown[#shown + 1] = e else hidden[#hidden + 1] = e end
+	end
+	for _, e in ipairs(hidden) do shown[#shown + 1] = e end
+	me.list = shown
+end
+
+RefreshList = function()
+	if not window:IsShown() or not me then return end
+	ShownFirst()
+	-- the lines to show: all, or with a search only those whose name contains the text
+	local find = strtrim(search:GetText() or ""):lower()
+	local visible = me.list
+	if find ~= "" then
+		visible = {}
+		for _, e in ipairs(me.list) do
+			if NameOf(e):lower():find(find, 1, true) then visible[#visible + 1] = e end
+		end
+	end
+	frameBox:SetChecked(CustomCounterDB.frame and true or false)
+	compactBox:SetChecked(CustomCounterDB.compact and true or false)
+	hideBox:SetChecked(CustomCounterDB.hidden and true or false)
+	for i, entry in ipairs(visible) do
+		local row = rows[i] or MakeRow(i)
+		row.entry = entry
+		row.box:SetChecked(entry.show ~= false)
+		row.name:SetText(NameOf(entry))
+		row.count:SetText(Short(Amount(entry)))
+		row.icon.tex:SetTexture(IconOf(entry))
+		if not row.goal:HasFocus() then row.goal:SetText(entry.goal and tostring(entry.goal) or "") end
+		row.left:SetChecked(entry.left and true or false)
+		row.left:SetEnabled(entry.goal ~= nil)
+		-- the arrows move a line only among the shown ones, or among the not shown ones
+		-- (not during a search: the neighbour in the list may be one that is not shown)
+		local shown = entry.show ~= false
+		local above, below = me.list[i - 1], me.list[i + 1]
+		row.up:SetEnabled(find == "" and above ~= nil and (above.show ~= false) == shown)
+		row.down:SetEnabled(find == "" and below ~= nil and (below.show ~= false) == shown)
+		row:Show()
+	end
+	for i = #visible + 1, #rows do rows[i]:Hide() end
+	content:SetHeight((#visible + 1) * ROW)
+	if #me.list == 0 then
+		message:SetText("Nothing counted yet: click into Add:, then Shift + click an item in your bags.")
+	elseif #visible == 0 then
+		message:SetText("Nothing in the list matches \"" .. find .. "\".")
+	elseif (message:GetText() or ""):find("^Nothing in the list matches") then
+		message:SetText("") -- the search found something again
+	end
+end
+
+-- adds a line: kind = "item" | "currency" | "gold"
+local function AddEntry(kind, id)
+	local key = kind == "gold" and "gold" or (kind .. ":" .. id)
+	for _, e in ipairs(me.list) do
+		if e.key == key then
+			message:SetText(NameOf(e) .. " is already in the list.")
+			return
+		end
+	end
+	local entry = { key = key, kind = kind, id = id, show = true }
+	table.insert(me.list, entry)
+	message:SetText("Added " .. NameOf(entry) .. " - you have " .. Short(Amount(entry)) .. ". Set a goal in its line.")
+	UpdateTracker()
+	RefreshList()
+end
+addGoldButton:SetScript("OnClick", function() AddEntry("gold") end)
+
+-- an item in the bags with this name -> its item ID
+local function FindItemInBags(lname)
+	if not C_Container then return end
+	for bag = 0, NUM_TOTAL_EQUIPPED_BAG_SLOTS or NUM_BAG_SLOTS or 4 do
+		for slot = 1, C_Container.GetContainerNumSlots(bag) do
+			local info = C_Container.GetContainerItemInfo(bag, slot)
+			local name = info and info.itemID and C_Item.GetItemNameByID(info.itemID)
+			if name and name:lower() == lname then return info.itemID end
+		end
+	end
+end
+
+-- a currency with this name (from the Currency tab; folded headers hide theirs) -> its ID
+local function FindCurrency(lname)
+	if not C_CurrencyInfo then return end
+	for i = 1, C_CurrencyInfo.GetCurrencyListSize() do
+		local info = C_CurrencyInfo.GetCurrencyListInfo(i)
+		if info and not info.isHeader and info.name and info.name:lower() == lname then
+			return info.currencyID
+		end
+	end
+end
+
+-- adds what was typed, dropped or Shift-clicked into the field (and /cc add ...)
+local function AddText(text)
+	text = strtrim(text or "")
+	if text == "" then return end
+	local itemID = tonumber(text:match("|Hitem:(%d+)"))
+	local currencyID = tonumber(text:match("|Hcurrency:(%d+)"))
+	if itemID then return AddEntry("item", itemID) end
+	if currencyID then return AddEntry("currency", currencyID) end
+	local lower = text:lower()
+	if lower == "gold" then return AddEntry("gold") end
+	local id = text:match("^%d+$") and tonumber(text)
+	if id then
+		if C_Item.GetItemInfoInstant(id) then return AddEntry("item", id) end
+		message:SetText("|cffff4040There is no item with the ID " .. id .. ".|r")
+		return
+	end
+	id = FindItemInBags(lower)
+	if id then return AddEntry("item", id) end
+	id = FindCurrency(lower)
+	if id then return AddEntry("currency", id) end
+	message:SetText("|cffff4040No item \"" .. text .. "\" in your bags and no such currency. Shift + click it instead.|r")
+end
+
+local function AddTyped()
+	AddText(input:GetText())
+	input:SetText("")
+	input:ClearFocus()
+end
+addButton:SetScript("OnClick", AddTyped)
+input:SetScript("OnEnterPressed", AddTyped)
+
+-- an item dragged from the bags onto the field
+local function AddDropped()
+	local kind, id = GetCursorInfo()
+	if kind == "item" and id then
+		ClearCursor()
+		AddEntry("item", id)
+	end
+end
+input:SetScript("OnReceiveDrag", AddDropped)
+input:HookScript("OnMouseDown", function() if GetCursorInfo() then AddDropped() end end)
+
+-- Shift + click on an item or a currency while the field has the cursor puts its link there
+if ChatFrameUtil and ChatFrameUtil.InsertLink then
+	hooksecurefunc(ChatFrameUtil, "InsertLink", function(link)
+		if link and input:HasFocus() then input:SetText(link) end
+	end)
+end
+
+window:SetScript("OnShow", function(self)
+	message:SetText("")
+	if portrait then SetPortraitTexture(portrait, "player") end -- the player's face, as in Buff Checker
+	C_Timer.After(0, function()
+		if self:IsShown() then self:RegisterEvent("GLOBAL_MOUSE_UP") end
+	end)
+	RefreshList()
+end)
+window:SetScript("OnHide", function(self)
+	self:UnregisterEvent("GLOBAL_MOUSE_UP")
+end)
+
+---------------------------------------------------------------------------
+-- START
+---------------------------------------------------------------------------
+local function LoadSettings()
+	CustomCounterDB = CustomCounterDB or {}
+	local db = CustomCounterDB
+	db.chars = db.chars or {}
+	-- one list per character, by name and surname
+	local name, surname = UnitName("player")
+	local charKey = (surname and surname ~= "") and (name .. " " .. surname) or name
+	db.chars[charKey] = db.chars[charKey] or { list = {} }
+	me = db.chars[charKey]
+	if db.pos then
+		tracker:ClearAllPoints()
+		tracker:SetPoint(db.pos[1], UIParent, db.pos[2], db.pos[3], db.pos[4])
+	end
+	UpdateTracker()
+end
+
+-- the amounts change: read them again (several bag changes come as one BAG_UPDATE_DELAYED)
+local function Changed()
+	if not me then return end
+	UpdateTracker()
+	RefreshList()
+end
+
+local events = CreateFrame("Frame")
+events:RegisterEvent("PLAYER_LOGIN")
+events:RegisterEvent("BAG_UPDATE_DELAYED")
+events:RegisterEvent("PLAYER_MONEY")
+events:RegisterEvent("CURRENCY_DISPLAY_UPDATE")
+events:RegisterEvent("GET_ITEM_INFO_RECEIVED") -- the name of an item came from the server
+events:RegisterEvent("MODIFIER_STATE_CHANGED")
+events:SetScript("OnEvent", function(self, event)
+	if event == "PLAYER_LOGIN" then
+		LoadSettings()
+	elseif event == "MODIFIER_STATE_CHANGED" then
+		-- the tracker takes the mouse only while Alt is held (to be dragged)
+		tracker:EnableMouse(IsAltKeyDown())
+	else
+		Changed()
+	end
+end)
+
+SLASH_CUSTOMCOUNTER1 = "/cc"
+SLASH_CUSTOMCOUNTER2 = "/customcounter"
+SlashCmdList.CUSTOMCOUNTER = function(msg)
+	local cmd, rest = (msg or ""):match("^(%S*)%s*(.-)%s*$")
+	cmd = cmd:lower()
+	-- /cc add <item link, item ID, name or gold> (usable in a macro)
+	if cmd == "add" then
+		AddText(rest)
+		print("Custom Counter: " .. (message:GetText() or ""))
+		return
+	end
+	-- /cc hide, /cc show = the "Hide" tick (usable in a macro)
+	if cmd == "hide" or cmd == "show" then
+		SetHidden(cmd == "hide")
+		print("Custom Counter: " .. (CustomCounterDB.hidden and "hidden - /cc show shows it again." or "shown."))
+		return
+	end
+	window:SetShown(not window:IsShown())
+end
