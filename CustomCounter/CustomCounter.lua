@@ -15,9 +15,10 @@ local PAD_LEFT, PAD_RIGHT = 14, 13   -- space inside the optional window frame (
 local PAD_TOP, PAD_BOTTOM = 33, 14
 local ROW = 28                       -- height of a line in the /cc window
 local GOLD_ICON = "Interface\\MoneyFrame\\UI-GoldIcon"
+local REP_ICON = "Interface\\Icons\\Achievement_Reputation_01" -- factions have no icon of their own
 
 -- CustomCounterDB = {
---   chars[charKey] = { list = { { key, kind = "item" | "currency" | "gold" | "skill", id, name, show, goal, left } ... } },
+--   chars[charKey] = { list = { { key, kind = "item" | "currency" | "gold" | "skill" | "rep", id, name, show, goal, left } ... } },
 --   pos = tracker position, frame = window frame on, compact, hidden, collapsed, sectionCollapsed }
 CustomCounterDB = CustomCounterDB
 local me        -- CustomCounterDB.chars[charKey]
@@ -91,6 +92,45 @@ local SKILL_ICONS = {
 local SECONDARY_PROFESSIONS = { [185] = true, [129] = true, [356] = true,
 	["cooking"] = true, ["first aid"] = true, ["fishing"] = true }
 
+-- a faction of the Reputation tab by its faction ID
+local function RepInfo(id)
+	return C_Reputation and C_Reputation.GetFactionDataByID(id)
+end
+
+-- the factions of the Reputation tab under their headers: { { header, name, factionID } ... }
+-- (the factions under a folded header are left out by the game)
+local function FactionList()
+	local list, header = {}, nil
+	if not C_Reputation then return list end
+	for i = 1, C_Reputation.GetNumFactions() do
+		local data = C_Reputation.GetFactionDataByIndex(i)
+		if data and data.isHeader and not data.isHeaderWithRep then
+			header = data.name
+		elseif data and data.name and data.factionID and data.factionID > 0 then
+			list[#list + 1] = { header = header, name = data.name, factionID = data.factionID }
+		end
+	end
+	return list
+end
+
+-- a reputation as the game shows it: Honored 11,931/12,000 -> 11931, 12000, "Honored"
+-- (at the top - Exalted - there is no next step: goal nil)
+local function RepProgress(entry)
+	local data = RepInfo(entry.id)
+	if not data then return 0, nil, nil end
+	local standing = GetText and GetText("FACTION_STANDING_LABEL" .. data.reaction, UnitSex("player"))
+		or _G["FACTION_STANDING_LABEL" .. data.reaction]
+	local width = data.nextReactionThreshold - data.currentReactionThreshold
+	if width <= 0 then return 0, nil, standing end
+	return data.currentStanding - data.currentReactionThreshold, width, standing
+end
+
+-- the goal of a line: the one typed in, for a reputation the next standing (fixed by the game)
+local function GoalOf(entry)
+	if entry.kind == "rep" then return select(2, RepProgress(entry)) end
+	return entry.goal
+end
+
 -- the skills of the Skills tab under their headers: { { header, name, skillID } ... }
 -- (the skills under a folded header are left out by the game)
 local function SkillList()
@@ -134,6 +174,8 @@ local function Amount(entry)
 	elseif entry.kind == "skill" then
 		local info = SkillInfo(entry.id)
 		return info and info.rank or 0
+	elseif entry.kind == "rep" then
+		return (RepProgress(entry))
 	end
 	return math.floor(GetMoney() / 10000)
 end
@@ -152,6 +194,10 @@ local function NameOf(entry)
 		local info = SkillInfo(entry.id)
 		if info and info.name and info.name ~= "" then entry.name = info.name end
 		return entry.name or ("Skill " .. entry.id)
+	elseif entry.kind == "rep" then
+		local data = RepInfo(entry.id)
+		if data and data.name and data.name ~= "" then entry.name = data.name end
+		return entry.name or ("Faction " .. entry.id)
 	end
 	return "Gold"
 end
@@ -167,6 +213,8 @@ local function IconOf(entry)
 		if SKILL_ICONS[entry.id] then return SKILL_ICONS[entry.id] end
 		local icon = C_Spell and C_Spell.GetSpellTexture and C_Spell.GetSpellTexture(NameOf(entry))
 		return icon or "Interface\\Icons\\INV_Misc_QuestionMark"
+	elseif entry.kind == "rep" then
+		return REP_ICON
 	end
 	return GOLD_ICON
 end
@@ -233,6 +281,7 @@ local SECTIONS = {
 	{ key = "currencies", title = "Currencies", has = function(entry) return entry.kind == "currency" or entry.kind == "gold" end },
 	{ key = "professions", title = "Professions", has = function(entry) return IsProfession(entry) end },
 	{ key = "skills", title = "Skills", has = function(entry) return entry.kind == "skill" and not IsProfession(entry) end },
+	{ key = "reputation", title = "Reputation", has = function(entry) return entry.kind == "rep" end },
 }
 for _, section in ipairs(SECTIONS) do
 	section.bar = MakeBar(26, "UI-QuestTracker-Secondary-Objective-Header", section.title,
@@ -382,12 +431,19 @@ local function AddLine(entry, y)
 		line.count:SetPoint("TOPLEFT", line.title, "BOTTOMLEFT", 0, -LINE_SPACING)
 		line.count:SetJustifyH("LEFT")
 	end
-	if entry.goal and count >= entry.goal then
+	local goal = GoalOf(entry)
+	-- a reputation: its standing before the numbers (not in compact: no room), "Exalted" alone at the top
+	local standing = entry.kind == "rep" and select(3, RepProgress(entry)) or nil
+	if goal and count >= goal then
 		-- done, like a finished quest objective: green tick, grey text
-		line.count:SetText("|A:common-icon-checkmark:12:12|a " .. Short(count) .. "/" .. Short(entry.goal))
+		line.count:SetText("|A:common-icon-checkmark:12:12|a " .. Short(count) .. "/" .. Short(goal))
 		line.count:SetTextColor(DONE_COLOR.r, DONE_COLOR.g, DONE_COLOR.b)
+	elseif entry.kind == "rep" and not goal then
+		line.count:SetText((compact and "" or (QUEST_DASH or "- ")) .. (standing or ""))
+		line.count:SetTextColor(LINE_COLOR.r, LINE_COLOR.g, LINE_COLOR.b)
 	else
-		line.count:SetText((compact and "" or (QUEST_DASH or "- ")) .. GoalText(count, entry.goal, entry.left))
+		line.count:SetText((compact and "" or (QUEST_DASH or "- ")) .. ((standing and not compact) and (standing .. " ") or "")
+			.. GoalText(count, goal, entry.left))
 		line.count:SetTextColor(LINE_COLOR.r, LINE_COLOR.g, LINE_COLOR.b)
 	end
 	local icon = IconOf(entry)
@@ -509,6 +565,15 @@ addSkillButton:SetText("Add skill")
 ButtonTip(addSkillButton, "Add skill", "A menu of the skills of your Skills tab. Professions go to the \"Professions\" section on the screen, the rest to \"Skills\". "
 	.. "Skills under a folded header in the Skills tab are not in the menu.")
 local skillMenu = CreateFrame("Frame", "CustomCounterSkillMenu", UIParent, "UIDropDownMenuTemplate")
+
+-- a menu of all factions of the Reputation tab
+local addRepButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+addRepButton:SetSize(100, 22)
+addRepButton:SetPoint("LEFT", addSkillButton, "RIGHT", 6, 0)
+addRepButton:SetText("Add rep")
+ButtonTip(addRepButton, "Add reputation", "A menu of the factions of your Reputation tab. The line shows the standing and the way to the next one, "
+	.. "as the game does: Honored 11,931/12,000. Factions under a folded header in the Reputation tab are not in the menu.")
+local repMenu = CreateFrame("Frame", "CustomCounterRepMenu", UIParent, "UIDropDownMenuTemplate")
 
 -- search: shows only the lines whose name contains the typed text (the rest are only hidden in the list)
 local search = CreateFrame("EditBox", nil, window, "SearchBoxTemplate")
@@ -686,6 +751,10 @@ local function MakeRow(i)
 			GameTooltip:AddLine(NameOf(entry))
 			if info then GameTooltip:AddLine(info.rank .. " / " .. info.maxRank, 1, 1, 1) end
 			GameTooltip:AddLine("Skill ID " .. entry.id, 0.5, 0.5, 0.5) -- for SKILL_ICONS
+		elseif entry.kind == "rep" then
+			local count, goal, standing = RepProgress(entry)
+			GameTooltip:AddLine(NameOf(entry))
+			GameTooltip:AddLine((standing or "") .. (goal and ("  " .. Short(count) .. " / " .. Short(goal)) or ""), 1, 1, 1)
 		else
 			GameTooltip:AddLine("Gold")
 			GameTooltip:AddLine(GetMoneyString and GetMoneyString(GetMoney()) or Short(Amount(entry)), 1, 1, 1)
@@ -783,9 +852,12 @@ RefreshList = function()
 		row.name:SetText(NameOf(entry))
 		row.count:SetText(Short(Amount(entry)))
 		row.icon.tex:SetTexture(IconOf(entry))
-		if not row.goal:HasFocus() then row.goal:SetText(entry.goal and tostring(entry.goal) or "") end
+		-- a reputation's goal is the next standing, set by the game: shown, not editable
+		local goal = GoalOf(entry)
+		row.goal:SetEnabled(entry.kind ~= "rep")
+		if not row.goal:HasFocus() then row.goal:SetText(goal and tostring(goal) or "") end
 		row.left:SetChecked(entry.left and true or false)
-		row.left:SetEnabled(entry.goal ~= nil)
+		row.left:SetEnabled(goal ~= nil)
 		-- the arrows move a line only among the shown ones, or among the not shown ones
 		-- (not during a search: the neighbour in the list may be one that is not shown)
 		local shown = entry.show ~= false
@@ -805,7 +877,7 @@ RefreshList = function()
 	end
 end
 
--- adds a line: kind = "item" | "currency" | "gold" | "skill"
+-- adds a line: kind = "item" | "currency" | "gold" | "skill" | "rep"
 local function AddEntry(kind, id)
 	local key = kind == "gold" and "gold" or (kind .. ":" .. id)
 	for _, e in ipairs(me.list) do
@@ -816,7 +888,12 @@ local function AddEntry(kind, id)
 	end
 	local entry = { key = key, kind = kind, id = id, show = true }
 	table.insert(me.list, entry)
-	message:SetText("Added " .. NameOf(entry) .. " - you have " .. Short(Amount(entry)) .. ". Set a goal in its line.")
+	if kind == "rep" then
+		local count, goal, standing = RepProgress(entry)
+		message:SetText("Added " .. NameOf(entry) .. " - " .. (standing or "") .. (goal and (" " .. Short(count) .. "/" .. Short(goal)) or "") .. ".")
+	else
+		message:SetText("Added " .. NameOf(entry) .. " - you have " .. Short(Amount(entry)) .. ". Set a goal in its line.")
+	end
 	UpdateTracker()
 	RefreshList()
 end
@@ -842,6 +919,28 @@ UIDropDownMenu_Initialize(skillMenu, function()
 end, "MENU")
 addSkillButton:SetScript("OnClick", function(self)
 	ToggleDropDownMenu(1, nil, skillMenu, self, 0, 0)
+end)
+
+UIDropDownMenu_Initialize(repMenu, function()
+	local header
+	for _, faction in ipairs(FactionList()) do
+		if faction.header ~= header then
+			header = faction.header
+			local title = UIDropDownMenu_CreateInfo()
+			title.text, title.isTitle, title.notCheckable = header or "", true, true
+			UIDropDownMenu_AddButton(title)
+		end
+		local info = UIDropDownMenu_CreateInfo()
+		info.text, info.arg1, info.notCheckable = faction.name, faction.factionID, true
+		info.func = function(_, id)
+			CloseDropDownMenus()
+			AddEntry("rep", id)
+		end
+		UIDropDownMenu_AddButton(info)
+	end
+end, "MENU")
+addRepButton:SetScript("OnClick", function(self)
+	ToggleDropDownMenu(1, nil, repMenu, self, 0, 0)
 end)
 
 -- an item in the bags with this name -> its item ID
@@ -900,7 +999,10 @@ local function AddText(text)
 	if id then return AddEntry("currency", id) end
 	id = FindSkill(lower)
 	if id then return AddEntry("skill", id) end
-	message:SetText("|cffff4040No item \"" .. text .. "\" in your bags, and no currency or skill of that name.|r")
+	for _, faction in ipairs(FactionList()) do
+		if faction.name:lower() == lower then return AddEntry("rep", faction.factionID) end
+	end
+	message:SetText("|cffff4040No item \"" .. text .. "\" in your bags, and no currency, skill or faction of that name.|r")
 end
 
 local function AddTyped()
@@ -973,6 +1075,7 @@ events:RegisterEvent("BAG_UPDATE_DELAYED")
 events:RegisterEvent("PLAYER_MONEY")
 events:RegisterEvent("CURRENCY_DISPLAY_UPDATE")
 events:RegisterEvent("SKILL_LINES_CHANGED")
+events:RegisterEvent("UPDATE_FACTION")
 events:RegisterEvent("GET_ITEM_INFO_RECEIVED") -- the name of an item came from the server
 events:RegisterEvent("MODIFIER_STATE_CHANGED")
 events:SetScript("OnEvent", function(self, event)

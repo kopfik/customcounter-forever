@@ -1,6 +1,6 @@
 ## Interface: 16001
 ## Title: Custom Counter
-## Notes: Counts items in your bags, gold, currencies and skills towards your goals and shows them like the quest tracker. /cc opens the list.
+## Notes: Counts items in your bags, gold, currencies, skills and reputations towards your goals and shows them like the quest tracker. /cc opens the list.
 ## Version: 0.1
 ## SavedVariables: CustomCounterDB
 
