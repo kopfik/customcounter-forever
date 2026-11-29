@@ -11,6 +11,8 @@ Frozen Orb
 
 It looks and works like its sibling addon Kill Counter.
 
+![Custom Counter: the counts on the screen (left) and the /cc list](docs/screenshot.png)
+
 ---
 
 **Project status:** Early version (0.1).
