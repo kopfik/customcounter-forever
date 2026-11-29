@@ -1,13 +1,14 @@
 -- CustomCounter - written entirely by AI (Claude), designed and tested in the game by the maintainer.
 --
--- Counts what you choose - items in your bags, gold, currencies (emblems, tokens...) - towards a goal
+-- Counts what you choose - items in your bags, gold, currencies (emblems, tokens...), skills
+-- (professions, weapon skills...) - towards a goal
 -- you set, and shows it on the screen in the style of the quest tracker:
 --     Frozen Orb
 --       - 12/20 (60%)
 -- /cc opens the list. The look and the window are the same as in Kill Counter.
 --
 -- Nothing is counted by the addon itself: the numbers are read from the game whenever they change
--- (items in the bags, money, currencies), so they are always the real amounts of this character.
+-- (items in the bags, money, currencies, skills), so they are always the real amounts of this character.
 
 local TRACKER_WIDTH = 260            -- as wide as the quest tracker
 local PAD_LEFT, PAD_RIGHT = 14, 13   -- space inside the optional window frame (as in Buff Checker)
@@ -16,7 +17,7 @@ local ROW = 28                       -- height of a line in the /cc window
 local GOLD_ICON = "Interface\\MoneyFrame\\UI-GoldIcon"
 
 -- CustomCounterDB = {
---   chars[charKey] = { list = { { key, kind = "item" | "currency" | "gold", id, name, show, goal, left } ... } },
+--   chars[charKey] = { list = { { key, kind = "item" | "currency" | "gold" | "skill", id, name, show, goal, left } ... } },
 --   pos = tracker position, frame = window frame on, compact, hidden, collapsed, sectionCollapsed }
 CustomCounterDB = CustomCounterDB
 local me        -- CustomCounterDB.chars[charKey]
@@ -40,6 +41,61 @@ local function CurrencyInfo(id)
 	return C_CurrencyInfo and C_CurrencyInfo.GetCurrencyInfo(id)
 end
 
+-- a skill line of the Skills tab (Tailoring, Fishing, Swords...) by its skill ID
+local function SkillInfo(id)
+	return C_SkillInfo and C_SkillInfo.GetSkillLineInfoByID(id)
+end
+
+-- SKILL_ICONS: the icon of a profession by its skill ID. The game gives skills no icon; without a line
+-- here the icon of the spell with the skill's name is used (that one can be wrong: "Tailoring" gave
+-- the Enchanting icon). To add one: [skill ID] = "Interface\\Icons\\<icon name>".
+local SKILL_ICONS = {
+	[171] = "Interface\\Icons\\Trade_Alchemy",
+	[164] = "Interface\\Icons\\Trade_BlackSmithing",
+	[333] = "Interface\\Icons\\Trade_Engraving",               -- Enchanting
+	[202] = "Interface\\Icons\\Trade_Engineering",
+	[182] = "Interface\\Icons\\Trade_Herbalism",
+	[165] = "Interface\\Icons\\Trade_LeatherWorking",
+	[186] = "Interface\\Icons\\Trade_Mining",
+	[393] = "Interface\\Icons\\INV_Misc_Pelt_Wolf_01",         -- Skinning
+	[197] = "Interface\\Icons\\Trade_Tailoring",
+	[755] = "Interface\\Icons\\INV_Misc_Gem_01",               -- Jewelcrafting
+	[773] = "Interface\\Icons\\INV_Inscription_Tradeskill01",  -- Inscription
+	[185] = "Interface\\Icons\\INV_Misc_Food_15",              -- Cooking
+	[129] = "Interface\\Icons\\Spell_Holy_SealOfSacrifice",    -- First Aid
+	[356] = "Interface\\Icons\\Trade_Fishing",
+}
+
+-- the skills of the Skills tab under their headers: { { header, name, skillID } ... }
+-- (the skills under a folded header are left out by the game)
+local function SkillList()
+	local list, header = {}, nil
+	if not C_SkillInfo then return list end
+	for i = 1, C_SkillInfo.GetNumSkillLines() do
+		local info = C_SkillInfo.GetSkillLineInfo(i)
+		if info and info.isHeader then
+			header = info.name
+		elseif info and info.name then
+			list[#list + 1] = { header = header, name = info.name, skillID = info.skillID }
+		end
+	end
+	return list
+end
+
+-- is this skill a profession (under the "Professions" header of the Skills tab)? Remembered in the
+-- line, so it stays right also while that header is folded.
+local function IsProfession(entry)
+	if entry.kind ~= "skill" then return false end
+	if entry.profession == nil then
+		for _, skill in ipairs(SkillList()) do
+			if skill.skillID == entry.id then
+				entry.profession = (skill.header == (TRADE_SKILLS or "Professions") or skill.header == "Professions")
+			end
+		end
+	end
+	return entry.profession and true or false
+end
+
 -- how much of it this character has now: items in the bags, the currency, gold (whole gold coins)
 local function Amount(entry)
 	if entry.kind == "item" then
@@ -47,6 +103,9 @@ local function Amount(entry)
 	elseif entry.kind == "currency" then
 		local info = CurrencyInfo(entry.id)
 		return info and info.quantity or 0
+	elseif entry.kind == "skill" then
+		local info = SkillInfo(entry.id)
+		return info and info.rank or 0
 	end
 	return math.floor(GetMoney() / 10000)
 end
@@ -61,6 +120,10 @@ local function NameOf(entry)
 		local info = CurrencyInfo(entry.id)
 		if info and info.name and info.name ~= "" then entry.name = info.name end
 		return entry.name or ("Currency " .. entry.id)
+	elseif entry.kind == "skill" then
+		local info = SkillInfo(entry.id)
+		if info and info.name and info.name ~= "" then entry.name = info.name end
+		return entry.name or ("Skill " .. entry.id)
 	end
 	return "Gold"
 end
@@ -71,6 +134,11 @@ local function IconOf(entry)
 	elseif entry.kind == "currency" then
 		local info = CurrencyInfo(entry.id)
 		return info and info.iconFileID
+	elseif entry.kind == "skill" then
+		-- a skill has no icon of its own: from SKILL_ICONS, else the icon of the spell with its name
+		if SKILL_ICONS[entry.id] then return SKILL_ICONS[entry.id] end
+		local icon = C_Spell and C_Spell.GetSpellTexture and C_Spell.GetSpellTexture(NameOf(entry))
+		return icon or "Interface\\Icons\\INV_Misc_QuestionMark"
 	end
 	return GOLD_ICON
 end
@@ -131,10 +199,12 @@ local header = MakeBar(TOP_HEIGHT, "ui-questtracker-primary-objective-header", "
 	function() CustomCounterDB.collapsed = not CustomCounterDB.collapsed or nil end)
 header:SetPoint("TOPLEFT", 0, 0)
 
--- the two sections, like "Quests": each folds up on its own
+-- the sections, like "Quests": each folds up on its own
 local SECTIONS = {
 	{ key = "items", title = "Items", has = function(entry) return entry.kind == "item" end },
-	{ key = "currencies", title = "Currencies", has = function(entry) return entry.kind ~= "item" end },
+	{ key = "currencies", title = "Currencies", has = function(entry) return entry.kind == "currency" or entry.kind == "gold" end },
+	{ key = "professions", title = "Professions", has = function(entry) return IsProfession(entry) end },
+	{ key = "skills", title = "Skills", has = function(entry) return entry.kind == "skill" and not IsProfession(entry) end },
 }
 for _, section in ipairs(SECTIONS) do
 	section.bar = MakeBar(26, "UI-QuestTracker-Secondary-Objective-Header", section.title,
@@ -403,6 +473,15 @@ addGoldButton:SetPoint("TOPLEFT", 62, -32)
 addGoldButton:SetText("Add gold")
 ButtonTip(addGoldButton, "Add gold", "Counts the gold of this character (whole gold coins). Set a goal to see how far you are.")
 
+-- a menu of all skills of the Skills tab (professions, secondary skills, weapon skills...)
+local addSkillButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+addSkillButton:SetSize(100, 22)
+addSkillButton:SetPoint("LEFT", addGoldButton, "RIGHT", 6, 0)
+addSkillButton:SetText("Add skill")
+ButtonTip(addSkillButton, "Add skill", "A menu of the skills of your Skills tab. Professions go to the \"Professions\" section on the screen, the rest to \"Skills\". "
+	.. "Skills under a folded header in the Skills tab are not in the menu.")
+local skillMenu = CreateFrame("Frame", "CustomCounterSkillMenu", UIParent, "UIDropDownMenuTemplate")
+
 -- search: shows only the lines whose name contains the typed text (the rest are only hidden in the list)
 local search = CreateFrame("EditBox", nil, window, "SearchBoxTemplate")
 search:SetSize(180, 22)
@@ -454,11 +533,11 @@ addButton:SetSize(60, 22)
 addButton:SetPoint("LEFT", input, "RIGHT", 6, 0)
 addButton:SetText("Add")
 ButtonTip(addButton, "Add", "Click into the field, then Shift + click an item in your bags or a currency in the Currency tab. "
-	.. "Or drag an item onto the field, or type an item ID (the number in the Wowhead URL), the name of an item in your bags or of a currency, or \"gold\".")
+	.. "Or drag an item onto the field, or type an item ID (the number in the Wowhead URL), the name of an item in your bags, of a currency or of a skill (Tailoring, Fishing...), or \"gold\".")
 
 local inputHint = addRow:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
 inputHint:SetPoint("LEFT", addButton, "RIGHT", 8, 0)
-inputHint:SetText("Shift + click an item or currency")
+inputHint:SetText("Shift + click an item, currency, skill")
 
 local frameBox = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
 frameBox:SetSize(24, 24)
@@ -574,6 +653,11 @@ local function MakeRow(i)
 			GameTooltip:SetItemByID(entry.id)
 		elseif entry.kind == "currency" then
 			GameTooltip:SetCurrencyByID(entry.id)
+		elseif entry.kind == "skill" then
+			local info = SkillInfo(entry.id)
+			GameTooltip:AddLine(NameOf(entry))
+			if info then GameTooltip:AddLine(info.rank .. " / " .. info.maxRank, 1, 1, 1) end
+			GameTooltip:AddLine("Skill ID " .. entry.id, 0.5, 0.5, 0.5) -- for SKILL_ICONS
 		else
 			GameTooltip:AddLine("Gold")
 			GameTooltip:AddLine(GetMoneyString and GetMoneyString(GetMoney()) or Short(Amount(entry)), 1, 1, 1)
@@ -693,7 +777,7 @@ RefreshList = function()
 	end
 end
 
--- adds a line: kind = "item" | "currency" | "gold"
+-- adds a line: kind = "item" | "currency" | "gold" | "skill"
 local function AddEntry(kind, id)
 	local key = kind == "gold" and "gold" or (kind .. ":" .. id)
 	for _, e in ipairs(me.list) do
@@ -709,6 +793,28 @@ local function AddEntry(kind, id)
 	RefreshList()
 end
 addGoldButton:SetScript("OnClick", function() AddEntry("gold") end)
+
+UIDropDownMenu_Initialize(skillMenu, function()
+	local header
+	for _, skill in ipairs(SkillList()) do
+		if skill.header ~= header then
+			header = skill.header
+			local title = UIDropDownMenu_CreateInfo()
+			title.text, title.isTitle, title.notCheckable = header or "", true, true
+			UIDropDownMenu_AddButton(title)
+		end
+		local info = UIDropDownMenu_CreateInfo()
+		info.text, info.arg1, info.notCheckable = skill.name, skill.skillID, true
+		info.func = function(_, id)
+			CloseDropDownMenus()
+			AddEntry("skill", id)
+		end
+		UIDropDownMenu_AddButton(info)
+	end
+end, "MENU")
+addSkillButton:SetScript("OnClick", function(self)
+	ToggleDropDownMenu(1, nil, skillMenu, self, 0, 0)
+end)
 
 -- an item in the bags with this name -> its item ID
 local function FindItemInBags(lname)
@@ -733,6 +839,15 @@ local function FindCurrency(lname)
 	end
 end
 
+-- a skill of the Skills tab with this name (folded headers hide theirs) -> its skill ID
+local function FindSkill(lname)
+	if not C_SkillInfo then return end
+	for i = 1, C_SkillInfo.GetNumSkillLines() do
+		local info = C_SkillInfo.GetSkillLineInfo(i)
+		if info and not info.isHeader and info.name and info.name:lower() == lname then return info.skillID end
+	end
+end
+
 -- adds what was typed, dropped or Shift-clicked into the field (and /cc add ...)
 local function AddText(text)
 	text = strtrim(text or "")
@@ -741,6 +856,8 @@ local function AddText(text)
 	local currencyID = tonumber(text:match("|Hcurrency:(%d+)"))
 	if itemID then return AddEntry("item", itemID) end
 	if currencyID then return AddEntry("currency", currencyID) end
+	-- any other link (a profession, a spell...): its name, "[Tailoring]" -> "Tailoring"
+	text = text:match("|h%[(.-)%]|h") or text:match("^%[(.-)%]$") or text
 	local lower = text:lower()
 	if lower == "gold" then return AddEntry("gold") end
 	local id = text:match("^%d+$") and tonumber(text)
@@ -753,7 +870,9 @@ local function AddText(text)
 	if id then return AddEntry("item", id) end
 	id = FindCurrency(lower)
 	if id then return AddEntry("currency", id) end
-	message:SetText("|cffff4040No item \"" .. text .. "\" in your bags and no such currency. Shift + click it instead.|r")
+	id = FindSkill(lower)
+	if id then return AddEntry("skill", id) end
+	message:SetText("|cffff4040No item \"" .. text .. "\" in your bags, and no currency or skill of that name.|r")
 end
 
 local function AddTyped()
@@ -825,6 +944,7 @@ events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("BAG_UPDATE_DELAYED")
 events:RegisterEvent("PLAYER_MONEY")
 events:RegisterEvent("CURRENCY_DISPLAY_UPDATE")
+events:RegisterEvent("SKILL_LINES_CHANGED")
 events:RegisterEvent("GET_ITEM_INFO_RECEIVED") -- the name of an item came from the server
 events:RegisterEvent("MODIFIER_STATE_CHANGED")
 events:SetScript("OnEvent", function(self, event)
