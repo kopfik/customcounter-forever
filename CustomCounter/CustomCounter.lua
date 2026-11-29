@@ -64,7 +64,32 @@ local SKILL_ICONS = {
 	[185] = "Interface\\Icons\\INV_Misc_Food_15",              -- Cooking
 	[129] = "Interface\\Icons\\Spell_Holy_SealOfSacrifice",    -- First Aid
 	[356] = "Interface\\Icons\\Trade_Fishing",
+	[762] = "Interface\\Icons\\Ability_Mount_RidingHorse",     -- Riding
+	-- weapon skills and Defense
+	[173] = "Interface\\Icons\\INV_Weapon_ShortBlade_05",      -- Daggers
+	[43] = "Interface\\Icons\\INV_Sword_27",                   -- Swords
+	[55] = "Interface\\Icons\\INV_Sword_06",                   -- Two-Handed Swords
+	[44] = "Interface\\Icons\\INV_Axe_01",                     -- Axes
+	[172] = "Interface\\Icons\\INV_Axe_09",                    -- Two-Handed Axes
+	[54] = "Interface\\Icons\\INV_Mace_01",                    -- Maces
+	[160] = "Interface\\Icons\\INV_Mace_04",                   -- Two-Handed Maces
+	[136] = "Interface\\Icons\\INV_Staff_08",                  -- Staves
+	[229] = "Interface\\Icons\\INV_Spear_06",                  -- Polearms
+	[45] = "Interface\\Icons\\INV_Weapon_Bow_05",              -- Bows
+	[46] = "Interface\\Icons\\INV_Weapon_Rifle_01",            -- Guns
+	[226] = "Interface\\Icons\\INV_Weapon_Crossbow_01",        -- Crossbows
+	[176] = "Interface\\Icons\\INV_ThrowingKnife_02",          -- Thrown
+	[228] = "Interface\\Icons\\INV_Wand_01",                   -- Wands
+	[473] = "Interface\\Icons\\INV_Gauntlets_04",              -- Fist Weapons
+	[162] = "Interface\\Icons\\INV_Gauntlets_04",              -- Unarmed
+	[95] = "Interface\\Icons\\INV_Shield_06",                  -- Defense
 }
+
+-- the secondary professions (Cooking, First Aid, Fishing): shown under "Professions" too,
+-- although the Skills tab has them under "Secondary Skills"
+-- (by skill ID, and by name, as the IDs of the Forever client may differ)
+local SECONDARY_PROFESSIONS = { [185] = true, [129] = true, [356] = true,
+	["cooking"] = true, ["first aid"] = true, ["fishing"] = true }
 
 -- the skills of the Skills tab under their headers: { { header, name, skillID } ... }
 -- (the skills under a folded header are left out by the game)
@@ -82,10 +107,13 @@ local function SkillList()
 	return list
 end
 
--- is this skill a profession (under the "Professions" header of the Skills tab)? Remembered in the
+-- is this skill a profession (under the "Professions" header of the Skills tab, or a secondary one)? Remembered in the
 -- line, so it stays right also while that header is folded.
 local function IsProfession(entry)
 	if entry.kind ~= "skill" then return false end
+	local info = SkillInfo(entry.id)
+	local name = (info and info.name) or entry.name
+	if SECONDARY_PROFESSIONS[entry.id] or (name and SECONDARY_PROFESSIONS[name:lower()]) then return true end
 	if entry.profession == nil then
 		for _, skill in ipairs(SkillList()) do
 			if skill.skillID == entry.id then
