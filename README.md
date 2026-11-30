@@ -33,6 +33,7 @@ It looks and works like its sibling addon Kill Counter, which counts kills inste
 - [The counts on the screen](#the-counts-on-the-screen)
 - [The /cc window, piece by piece](#the-cc-window-piece-by-piece)
 - [Chat commands and macros](#chat-commands-and-macros)
+- [New version notice](#new-version-notice)
 - [Questions and problems](#questions-and-problems)
 - [Requirements](#requirements)
 
@@ -160,6 +161,18 @@ Open it with **`/cc`** (also `/customcounter`) or with a middle click on the **C
 | `/cc hide` / `/cc show` | Hides or shows the counts on the screen, like the **Hide** box. |
 
 All of them work from a macro.
+
+## New version notice
+
+When someone in your guild has a newer Custom Counter than you, you get one line in the chat, once per session:
+
+```
+Custom Counter: a newer version 0.3 is out (you have 0.2). Download it from https://github.com/kopfik/customcounter-forever
+```
+
+How it works: after login, Custom Counter tells its version number to the other copies of Custom Counter in your guild, in a hidden addon message (players do not see these in the chat). Whoever has a newer one tells it back. Nothing is downloaded or installed by itself, the game does not let addons do that. You update the same way as you installed it.
+
+This works only in a guild, and only from this version (0.2) on: older versions do not take part.
 
 ## Questions and problems
 
