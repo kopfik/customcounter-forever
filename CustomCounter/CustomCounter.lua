@@ -377,8 +377,15 @@ border.close:SetScript("OnClick", function()
 end)
 
 -- Alt+drag moves the tracker
-local function StartMove() if IsAltKeyDown() then tracker:StartMoving() end end
+local moving -- true while the tracker is being dragged
+local function StartMove()
+	if IsAltKeyDown() then
+		moving = true
+		tracker:StartMoving()
+	end
+end
 local function StopMove()
+	moving = nil
 	tracker:StopMovingOrSizing()
 	local point, _, relPoint, x, y = tracker:GetPoint()
 	CustomCounterDB.pos = { point, relPoint, x, y }
@@ -683,14 +690,20 @@ moveHint:SetText("Alt + drag moves the counts")
 
 local rows = {}
 
+-- the goal is saved to the line it was typed for: remembered when typing started, because the list
+-- can move under the box meanwhile (an amount changes, a line is added...)
 local function SaveGoal(box)
-	local entry = box:GetParent().entry
+	local entry = box.editing or box:GetParent().entry
+	box.editing = nil
 	if not entry then return end
 	local n = tonumber(box:GetText())
 	entry.goal = (n and n > 0) and n or nil
-	box:SetText(entry.goal and tostring(entry.goal) or "")
-	box:GetParent().left:SetEnabled(entry.goal ~= nil)
+	-- the box shows the goal of the line it belongs to now (the box may still count as focused here)
+	local shown = box:GetParent().entry
+	local goal = shown and GoalOf(shown)
+	box:SetText(goal and tostring(goal) or "")
 	UpdateTracker()
+	RefreshList()
 end
 
 -- the up / down arrows of a line (as in Buff Checker)
@@ -781,6 +794,7 @@ local function MakeRow(i)
 	row.goal:SetNumeric(true)
 	row.goal:SetMaxLetters(9)
 	row.goal:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+	row.goal:SetScript("OnEditFocusGained", function(self) self.editing = row.entry end)
 	row.goal:SetScript("OnEditFocusLost", SaveGoal)
 	ButtonTip(row.goal, "Goal", "How many you want to have. With a goal the count shows as 12/20 (60%). Empty = just the count.")
 
@@ -1062,11 +1076,17 @@ local function LoadSettings()
 	UpdateTracker()
 end
 
--- the amounts change: read them again (several bag changes come as one BAG_UPDATE_DELAYED)
+-- the amounts change: read them again, once for a burst of events (several bag changes come as one
+-- BAG_UPDATE_DELAYED, but item names and currencies can come in dozens at once, e.g. at the auction house)
+local changeQueued
 local function Changed()
-	if not me then return end
-	UpdateTracker()
-	RefreshList()
+	if not me or changeQueued then return end
+	changeQueued = true
+	C_Timer.After(0.1, function()
+		changeQueued = nil
+		UpdateTracker()
+		RefreshList()
+	end)
 end
 
 local events = CreateFrame("Frame")
@@ -1082,7 +1102,9 @@ events:SetScript("OnEvent", function(self, event)
 	if event == "PLAYER_LOGIN" then
 		LoadSettings()
 	elseif event == "MODIFIER_STATE_CHANGED" then
-		-- the tracker takes the mouse only while Alt is held (to be dragged)
+		-- the tracker takes the mouse only while Alt is held (to be dragged); Alt let go during a drag
+		-- ends the drag here (the mouse-up would not reach the tracker any more)
+		if moving and not IsAltKeyDown() then StopMove() end
 		tracker:EnableMouse(IsAltKeyDown())
 	else
 		Changed()
