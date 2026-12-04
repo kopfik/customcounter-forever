@@ -1,5 +1,9 @@
 # Custom Counter (WoW Forever)
 
+## Development has ended here. This addon moved to [petynkaddons-forever](https://github.com/kopfik/petynkaddons-forever).
+
+**This repository is no longer updated. Download the current version from https://github.com/kopfik/petynkaddons-forever**
+
 **Follows how much you have of something (items, gold, currencies, skills, reputations) and keeps your progress towards a goal on the screen, like the quest tracker.**
 
 Custom Counter is a World of Warcraft addon for the Forever client. Collecting 20 Frozen Orbs, saving up 500 gold, levelling Tailoring to 300, grinding to Exalted? You pick what to follow and how much of it you want, and the progress stays on the screen, in the same style as your quest list:
